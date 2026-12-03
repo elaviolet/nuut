@@ -7,6 +7,10 @@ Inspired by celestial harmony, planetary motion, astrological aspects and crysta
 - Web interface (follows your Touch live): <https://ametistawaves.com/nuut/>
 - Manual (PDF): <https://ametistawaves.com/nuut/Nuut-Manual-v0.2.pdf>
 
+## Video
+
+[![NUUT on the Synthux Academy Touch 2](https://img.youtube.com/vi/MZNOIBfPbqk/hqdefault.jpg)](https://www.youtube.com/watch?v=MZNOIBfPbqk)
+
 ## Controls
 
 <img src="assets/touch_nuut.png" alt="NUUT" width="300">
