@@ -29,17 +29,25 @@ class Constellation
 {
 public:
 
-    void SetKosmos(float value)
+    // Kosmos zone (0 = Planets, 1..9 = the chords): the second companion of one
+    // pad, and the companion of two pads, sit on the chord degree of this zone,
+    // as on the web page and in the manual.
+    void SetKosmosZone(int zone)
     {
-        value = fmaxf(0.0f, fminf(1.0f, value));
-
-        int newMode = static_cast<int>(roundf(value * 4.0f));
-
-        if(newMode != harmonyMode)
+        if(zone != kosmosZone)
         {
-            harmonyMode = newMode;
+            kosmosZone = zone;
             RebuildConstellation();
         }
+    }
+
+    // Place of a main voice in the chord: 0 = root (the planet pressed first),
+    // 1 and 2 = the other notes, in the order the web page uses. -1 = empty.
+    int GetRole(int voiceIndex) const
+    {
+        if(voiceIndex < 0 || voiceIndex >= 3)
+            return -1;
+        return voiceRole[voiceIndex];
     }
 
     // --------------------------------------------------------
@@ -88,6 +96,7 @@ public:
             if(mainPads[i] == -1)
             {
                 mainPads[i] = pad;
+                pressOrder[pad] = ++pressCounter;
                 RebuildConstellation();
                 return true;
             }
@@ -130,6 +139,7 @@ public:
             {
                 voicePad[i] = -1;
                 voiceIsExtra[i] = false;
+                voiceRole[i] = -1;
             }
 
             return;
@@ -151,6 +161,9 @@ public:
             if(voicePad[i] != -1)
                 voiceIsExtra[i] = !IsMainPad(voicePad[i]);
         }
+
+        // The pads left get their companions again (as on the web page).
+        RebuildConstellation();
     }
 
     // --------------------------------------------------------
@@ -227,7 +240,49 @@ private:
     // Current and previous constellation control values.
     float constellationAmount = 0.0f;
     float lastConstellationAmount = -1.0f;
-    int harmonyMode = 0;
+    int kosmosZone = 0;
+
+    // Order in which the pads were pressed: the first one is the root.
+    uint32_t pressOrder[10] = {};
+    uint32_t pressCounter = 0;
+    int voiceRole[3] = {-1, -1, -1};
+
+    // Chord degree (semitones) of the second companion for each Kosmos zone;
+    // zone 0 (Planets) uses a major third. Same table as the web page.
+    int ZoneDegree() const
+    {
+        static constexpr int kDeg[10] = {4, 7, 5, 2, 3, 3, 4, 4, 4, 4};
+        return kDeg[kosmosZone < 0 ? 0 : (kosmosZone > 9 ? 9 : kosmosZone)];
+    }
+
+    // The planet (not in `used`) whose note is closest to targetFrequency,
+    // comparing notes within half an octave around the root (as the web page).
+    int FindCompanion(float targetFrequency, float root, const int* used, int usedCount)
+    {
+        auto fold = [root](float f) {
+            const float lo = root * 0.70710678f, hi = root * 1.41421356f;
+            while(f < lo) f *= 2.0f;
+            while(f > hi) f *= 0.5f;
+            return f;
+        };
+        const float t = fold(targetFrequency);
+        int best = -1;
+        float bestDistance = 1.0e9f;
+        for(int pad = 0; pad < 10; pad++)
+        {
+            bool skip = false;
+            for(int u = 0; u < usedCount; u++)
+                if(used[u] == pad) skip = true;
+            if(skip) continue;
+            const float d = fabsf(log2f(fold(planets[pad].frequency) / t));
+            if(d < bestDistance)
+            {
+                bestDistance = d;
+                best = pad;
+            }
+        }
+        return best;
+    }
 
     // --------------------------------------------------------
     // CHECK MAIN PAD
@@ -264,48 +319,11 @@ private:
     }
 
     // --------------------------------------------------------
-    // FIND CLOSEST AVAILABLE PAD
-    // Finds the unused pad whose frequency is closest to
-    // the requested target frequency.
-    // --------------------------------------------------------
-
-    int FindClosestPad(float targetFrequency, int excludedPad = -1)
-    {
-        int bestPad = -1;
-        float bestDistance = 1000000.0f;
-
-        for(int pad = 0; pad < 10; pad++)
-        {
-            if(IsUsed(pad) || IsMainPad(pad) || pad == excludedPad)
-                continue;
-
-            float semitoneDistance =
-                12.0f * log2f(planets[pad].frequency / targetFrequency);
-
-            // Compare pitch classes, ignoring octave differences.
-            semitoneDistance -= 12.0f * roundf(semitoneDistance / 12.0f);
-
-            float distance = fabsf(semitoneDistance);
-
-            if(distance < bestDistance)
-            {
-                bestDistance = distance;
-                bestPad = pad;
-            }
-        }
-
-        return bestPad;
-    }
-
-    // --------------------------------------------------------
     // REBUILD CONSTELLATION
     // Recalculates the three main voice assignments and
     // assigns additional voices according to the control value.
     //
-    // With one main pad, it searches for frequencies near
-    // 1.5x and 2x the root frequency.
-    //
-    // With two main pads, it searches near their geometric mean.
+    // One or two main pads get silent companions (see FindCompanion).
     //
     // Additional voices are then assigned from unused pads.
     // --------------------------------------------------------
@@ -315,7 +333,7 @@ private:
         int desiredPads[3] = {-1, -1, -1};
         int desiredCount = 0;
 
-        // Collect the pads explicitly selected by the user.
+        // Collect the pads explicitly selected by the user, the first pressed first.
         for(int i = 0; i < 3; i++)
         {
             if(mainPads[i] != -1)
@@ -324,59 +342,35 @@ private:
                 desiredCount++;
             }
         }
+        for(int a = 0; a < desiredCount; a++)
+            for(int b = a + 1; b < desiredCount; b++)
+                if(pressOrder[desiredPads[b]] < pressOrder[desiredPads[a]])
+                {
+                    const int t = desiredPads[a];
+                    desiredPads[a] = desiredPads[b];
+                    desiredPads[b] = t;
+                }
 
         // ----------------------------------------------------
-        // GENERATE HARMONIC COMPANIONS
-        // One selected pad can generate up to two companions.
+        // COMPANIONS (silent, they count in the aspects), as on the web page:
+        //   one pad: a fifth, then the chord degree of Kosmos;
+        //   two pads: the chord degree of Kosmos.
         // ----------------------------------------------------
-
-        if(desiredCount == 1)
+        if(desiredCount >= 1 && desiredCount < 3)
         {
-            float root = planets[desiredPads[0]].frequency;
-
-            // The fifth is common to all harmony modes.
-            int extra1 = FindClosestPad(root * 1.5f);
-
-            if(extra1 != -1)
+            const float root = planets[desiredPads[0]].frequency;
+            if(desiredCount == 1)
             {
-                desiredPads[desiredCount] = extra1;
-                desiredCount++;
+                const int c = FindCompanion(root * 1.4983071f, root, desiredPads, desiredCount);
+                if(c != -1)
+                    desiredPads[desiredCount++] = c;
             }
-
-            // Select the second interval according to Kosmos.
-            float secondRatio = 1.25f; // Major third
-
-            switch(harmonyMode)
+            if(desiredCount == 2)
             {
-                case 0: secondRatio = 1.25f;      break; // Major
-                case 1: secondRatio = 1.125f;     break; // Sus2
-                case 2: secondRatio = 1.333333f;  break; // Sus4
-                case 3: secondRatio = 1.2f;       break; // Minor
-                case 4: secondRatio = 2.0f;       break; // Power
-            }
-
-            int extra2 = FindClosestPad(root * secondRatio, extra1);
-
-            if(extra2 != -1)
-            {
-                desiredPads[desiredCount] = extra2;
-                desiredCount++;
-            }
-        }
-        else if(desiredCount == 2)
-        {
-            float frequency1 = planets[desiredPads[0]].frequency;
-            float frequency2 = planets[desiredPads[1]].frequency;
-
-            float targetFrequency =
-                std::sqrt(frequency1 * frequency2);
-
-            int extra = FindClosestPad(targetFrequency);
-
-            if(extra != -1)
-            {
-                desiredPads[desiredCount] = extra;
-                desiredCount++;
+                const float ratio = exp2f(static_cast<float>(ZoneDegree()) / 12.0f);
+                const int c = FindCompanion(root * ratio, root, desiredPads, desiredCount);
+                if(c != -1)
+                    desiredPads[desiredCount++] = c;
             }
         }
 
@@ -429,6 +423,11 @@ private:
 
             voiceIsExtra[i] =
                 voicePad[i] != -1 && !IsMainPad(voicePad[i]);
+
+            voiceRole[i] = -1;
+            for(int j = 0; j < desiredCount; j++)
+                if(desiredPads[j] == voicePad[i] && voicePad[i] != -1)
+                    voiceRole[i] = j;
 
             // Update the voice frequency only when its pad changes.
             if(changed && voicePad[i] != -1)
@@ -490,6 +489,9 @@ private:
             return;
         }
 
-        voices[voiceIndex].frequency = planets[pad].frequency;
+        // Only the three main voices exist: the Celestia voices take their
+        // note straight from the planet table.
+        if(voiceIndex < 3)
+            voices[voiceIndex].frequency = planets[pad].frequency;
     }
 };

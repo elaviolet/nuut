@@ -120,6 +120,13 @@ public:
         echoFeedback_ = kEchoBaseFeedback + a * kEchoAlchemyFeedback;
     }
 
+    // Extra echo for a moment (0..1): more send and a longer tail. Used by the
+    // sign ingresses of the air signs.
+    void SetEchoBoost(float b)
+    {
+        echoBoost_ = fmaxf(0.0f, fminf(1.0f, b));
+    }
+
     // Brightness 0..1 (0 = Alchemy fader up, 1 = fully down).
     void SetBrightness(float b)
     {
@@ -216,10 +223,12 @@ public:
         echoDamp_ += kEchoDamp * ((tapL + tapR) * 0.5f - echoDamp_);
         // Same here: the echo loop must not build up low rumble.
         echoLow_ += 0.02f * (echoDamp_ - echoLow_);
-        echoLine_.Write(in + (echoDamp_ - echoLow_) * echoFeedback_);
+        const float fb = fminf(0.75f, echoFeedback_ + 0.12f * echoBoost_);
+        echoLine_.Write(in + (echoDamp_ - echoLow_) * fb);
 
-        left  = tapL * echoSend_;
-        right = tapR * echoSend_;
+        const float send = echoSend_ * (1.0f + 1.5f * echoBoost_);
+        left  = tapL * send;
+        right = tapR * send;
     }
 
 private:
@@ -251,6 +260,7 @@ private:
     float brightGain_   = 0.0f;
     float echoSend_     = 0.10f;
     float echoFeedback_ = 0.42f;
+    float echoBoost_    = 0.0f;
 
     float combLfo_ = 0.0f;
     float combLfoStep_ = 0.0f;

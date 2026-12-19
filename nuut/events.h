@@ -27,10 +27,22 @@
 // ============================================================
 
 
+// Cheap sine for a phase in [0, 1) (parabolic approximation, error about 0.1%):
+// much lighter than sinf() / cosf() in the per-sample code of the events.
+inline float NUUTEventSin01(float phase)
+{
+    const float x = 2.0f * phase - 1.0f;
+    float y = 4.0f * x * (1.0f - fabsf(x));
+    y = 0.225f * (y * fabsf(y) - y) + y;
+    return -y;
+}
+
 // Moves a frequency by octaves into [lo, hi] (hi must be >= 2 * lo).
 inline float NUUTEventFoldFrequency(float f, float lo, float hi)
 {
-    if(f <= 0.0f)
+    // A value that is not a normal frequency (zero, infinite, NaN) would make
+    // the loops below run for ever inside the audio interrupt.
+    if(!(f > 0.0f && f < 1.0e7f))
         return lo;
 
     while(f < lo)
@@ -166,14 +178,13 @@ inline float ProcessNUUTEventBell(
 
         if(chord == nullptr)
         {
-            const std::size_t b0 =
-                bell->direct ? (bell->rr++ % NUUTEventBell::BANK_COUNT) : 0;
-            bell->noteFreq[b0] = bell->direct
+            // One note now (the bell it rings on is chosen when it is struck).
+            bell->noteFreq[0] = bell->direct
                 ? frequency : fmaxf(180.0f, fminf(700.0f, frequency));
-            bell->noteVel[b0] = bell->direct ? bell->singleVel : 1.0f;
-            bell->noteTime[b0] = 0;
-            count = b0 + 1;
-            firstOpen = b0;
+            bell->noteVel[0] = bell->direct ? bell->singleVel : 1.0f;
+            bell->noteTime[0] = 0;
+            count = 1;
+            firstOpen = 0;
         }
         else
         {
@@ -326,23 +337,42 @@ inline float ProcessNUUTEventBell(
 
             if(bell->clock >= bell->noteTime[k])
             {
+                // The note rings on the quietest bell. Re-tuning a bell that is
+                // still ringing cut its sound at once: a click.
+                std::size_t b = 0;
+                float bestEnergy = 1.0e30f;
+                for(std::size_t n = 0; n < NUUTEventBell::BANK_COUNT; ++n)
+                {
+                    if(strike[n] != 0.0f)
+                        continue;           // already struck in this sample
+                    float e = 0.0f;
+                    for(std::size_t i = 0; i < NUUTEventBell::MODE_COUNT; ++i)
+                        if(bell->modeOn[n][i])
+                            e += bell->y1[n][i] * bell->y1[n][i] + bell->y2[n][i] * bell->y2[n][i];
+                    if(e < bestEnergy)
+                    {
+                        bestEnergy = e;
+                        b = n;
+                    }
+                }
+
                 for(std::size_t i = 0; i < NUUTEventBell::MODE_COUNT; ++i)
                 {
                     const float f = bell->noteFreq[k] * RATIOS[i];
 
                     // Partials that would be too high are left out.
-                    bell->modeOn[k][i] = f < sr * 0.40f;
+                    bell->modeOn[b][i] = f < sr * 0.40f;
 
                     const float radius = expf(-1.0f / (DECAY[i] * sr * bell->decayScale));
                     const float omega = TWO_PI * fminf(f, sr * 0.40f) / sr;
 
-                    bell->coeffA[k][i] = 2.0f * radius * cosf(omega);
-                    bell->coeffB[k][i] = -(radius * radius);
-                    bell->y1[k][i] = 0.0f;
-                    bell->y2[k][i] = 0.0f;
+                    bell->coeffA[b][i] = 2.0f * radius * cosf(omega);
+                    bell->coeffB[b][i] = -(radius * radius);
+                    bell->y1[b][i] = 0.0f;
+                    bell->y2[b][i] = 0.0f;
                 }
 
-                strike[k] = bell->noteVel[k];
+                strike[b] = bell->noteVel[k];
                 bell->noteDone[k] = true;
             }
         }
@@ -450,6 +480,9 @@ struct NUUTEventGong
     // Strength of the next strike (a repeated hit is softer, so the low
     // partials do not pile up on the ringing tail).
     float strikeGain = 1.0f;
+
+    // 1 = one stroke only (melody at its lowest), otherwise 2 or 3.
+    int maxStrokes = 3;
 
     // A gong gesture is two or three strokes: the first one at the trigger,
     // the others from this small sequencer.
@@ -592,7 +625,7 @@ inline float ProcessNUUTEventGong(
 
         // Three strokes, sometimes two.
         gong->rng = gong->rng * 1664525u + 1013904223u;
-        gong->seqLeft = (gong->rng >> 24) < 64 ? 1 : 2;
+        gong->seqLeft = gong->maxStrokes <= 1 ? 0 : ((gong->rng >> 24) < 64 ? 1 : 2);
         gong->seqIndex = 0;
         gong->seqTimer = static_cast<int>(SEQ_GAP[0] * sr);
         hit = true;
@@ -742,6 +775,9 @@ struct NUUTEventTribalDrum
     float impulse = 0.0f;
 
     std::uint32_t rng = 22222u;
+
+    // 1 = one stroke only (melody at its lowest), 2 or 3 = up to that many.
+    int maxStrokes = 3;
 
     // Stroke sequencer: phraseStep >= phraseCount means idle.
     std::size_t phraseStep = 0;
@@ -895,7 +931,8 @@ inline float ProcessNUUTEventTribalDrum(
 
         // Two or three short low strokes of the same drum, close together,
         // each a little different.
-        drum->phraseCount = rand01() < 0.80f ? 2 : 3;
+        drum->phraseCount = drum->maxStrokes <= 1 ? 1
+                            : (drum->maxStrokes == 2 || rand01() < 0.80f ? 2 : 3);
         drum->phraseStep = 0;
         drum->samplesToNext = 0;
 
@@ -949,7 +986,7 @@ inline float ProcessNUUTEventTribalDrum(
     if(drum->bodyPhase >= 1.0f)
         drum->bodyPhase -= 1.0f;
 
-    const float body = sinf(TWO_PI * drum->bodyPhase) * drum->bodyEnv;
+    const float body = NUUTEventSin01(drum->bodyPhase) * drum->bodyEnv;
     drum->bodyEnv *= drum->bodyDecay;
 
     // Slap: bright noise (noise minus its own low-pass).
@@ -1012,6 +1049,10 @@ struct NUUTEventFlute
     std::size_t blowLeft = 0;
 
     float tremPhase = 0.0f;
+    // The chiff (the "tongue" at the start of a blow) decays by a fixed factor
+    // per sample: same curve as exp(-t / 60 ms), without an expf per sample.
+    float chiffEnv = 0.0f;
+    float chiffK = 0.99965f;
     float airLp = 0.0f;
     int lastNote = -1;
 
@@ -1237,6 +1278,8 @@ inline float ProcessNUUTEventFlute(
         flute->blowTotal =
             static_cast<std::size_t>(flute->blowSeconds * sr);
         flute->blowLeft = flute->blowTotal;
+        flute->chiffEnv = 1.0f;
+        flute->chiffK = expf(-1.0f / (CHIFF_SECONDS * sr));
         flute->tremPhase = 0.0f;
         flute->trillPhase = 0.0f;
     }
@@ -1261,7 +1304,8 @@ inline float ProcessNUUTEventFlute(
         blow = fminf(1.0f, t / flute->blowAttack);
         blow = fminf(blow, tLeft / flute->blowRelease);
 
-        chiff = expf(-t / CHIFF_SECONDS);
+        chiff = flute->chiffEnv;
+        flute->chiffEnv *= flute->chiffK;
 
         --flute->blowLeft;
     }
@@ -1315,7 +1359,9 @@ inline float ProcessNUUTEventFlute(
         const float fade = fmaxf(0.0f, fminf(1.0f, (tPlayed - 0.45f) / 0.35f));
 
         const float wB =
-            fade * (0.5f - 0.5f * cosf(TWO_PI * flute->trillPhase));
+            fade * (0.5f - 0.5f * NUUTEventSin01(flute->trillPhase < 0.75f
+                                                   ? flute->trillPhase + 0.25f
+                                                   : flute->trillPhase - 0.75f));
 
         modalOutput = modalOutput * (1.0f - wB) + modalB * wB;
     }
@@ -1335,7 +1381,7 @@ inline float ProcessNUUTEventFlute(
                   / (0.8f * sr));
 
     const float trem =
-        1.0f + 0.15f * tremFade * sinf(TWO_PI * flute->tremPhase);
+        1.0f + 0.15f * tremFade * NUUTEventSin01(flute->tremPhase);
 
     return (modalOutput * trem + air) * FLUTE_LEVEL;
 }
@@ -1742,11 +1788,32 @@ struct NUUTEventVoice
     bool phTrill[PHRASE_MAX] = {};
     std::uint32_t phRng = 24680u;
     int phRr = 0;           // next string for a phrase note
-    bool phrasesOn = true;  // false (melody at zero): the old single gesture
+    // How the melodic instruments (bell, strings, flute) play an event:
+    //   0 = one single note (melody fader at the bottom: plays along with other
+    //       instruments without a melody of its own),
+    //   1 = the motif below, set by the main for every gesture.
+    int melodyMode = 1;
+    int singleIndex = 0;    // mode 0: which note of the chord (0 = root)
+
+    // The motif: steps on the scale of the chord (0 = root, 1 = the next note of
+    // the scale...), each with its length in seconds; the last may end in a trill.
+    static constexpr int MOTIF_MAX = 8;
+    int motifN = 0;
+    int motifStep[MOTIF_MAX] = {};
+    float motifDur[MOTIF_MAX] = {};
+    bool motifTrill = false;
+    bool motifHigh = false; // bells: a high or a low register
 
     // The instrument that played before the last change keeps ringing.
     NUUTEventTimbre prevTimbre = NUUTEventTimbre::CrystalBell;
     int prevLeft = 0;
+
+    // A third instrument (the aspect changed again while a tail was still
+    // ringing): it fades out quickly instead of being cut.
+    NUUTEventTimbre prev2Timbre = NUUTEventTimbre::CrystalBell;
+    int prev2Left = 0;
+    int prev2Len = 1;
+    float prev2Gain = 0.0f;
 
     // The three notes of the current chord (see SetNUUTEventChord).
     float chord[3] = {432.0f, 432.0f, 432.0f};
@@ -1829,6 +1896,29 @@ inline void SetNUUTEventOrigin(
 }
 
 
+inline void StopNUUTEventTimbre(NUUTEventVoice* voice, NUUTEventTimbre t)
+{
+    switch(t)
+    {
+        case NUUTEventTimbre::CrystalBell: StopNUUTEventBell(&voice->bell); break;
+        case NUUTEventTimbre::Gong: StopNUUTEventGong(&voice->gong); break;
+        case NUUTEventTimbre::TribalDrum: StopNUUTEventTribalDrum(&voice->tribalDrum); break;
+        case NUUTEventTimbre::Flute: StopNUUTEventFlute(&voice->flute); break;
+        case NUUTEventTimbre::String: StopNUUTEventString(&voice->string); break;
+    }
+}
+
+// Level of the tail of the previous instrument: full, then it fades out over
+// the last quarter of a second.
+inline float NUUTEventTailGain(const NUUTEventVoice* voice)
+{
+    const int fadeLen = static_cast<int>(0.25f * voice->sampleRate);
+    if(voice->prevLeft >= fadeLen)
+        return 1.0f;
+    const float g = static_cast<float>(voice->prevLeft) / static_cast<float>(fadeLen);
+    return g * g;
+}
+
 inline void SetNUUTEventTimbre(
     NUUTEventVoice* voice,
     NUUTEventTimbre timbre)
@@ -1839,14 +1929,48 @@ inline void SetNUUTEventTimbre(
         voice->bell.direct = false;
         voice->string.direct = false;
 
-        // The instrument that was playing is not cut: it rings out (a gong
-        // for 4 s, the others for 1 s) while the new one starts.
         const NUUTEventTimbre old = voice->timbre;
-        if(old != NUUTEventTimbre::CrystalBell) StopNUUTEventBell(&voice->bell);
-        if(old != NUUTEventTimbre::Gong) StopNUUTEventGong(&voice->gong);
-        if(old != NUUTEventTimbre::TribalDrum) StopNUUTEventTribalDrum(&voice->tribalDrum);
-        if(old != NUUTEventTimbre::Flute) StopNUUTEventFlute(&voice->flute);
-        if(old != NUUTEventTimbre::String) StopNUUTEventString(&voice->string);
+
+        // The tail still ringing from the change before (a third instrument):
+        // it fades out in 80 ms from where it is, it is not cut.
+        if(voice->prevLeft > 0 && voice->prevTimbre != old && voice->prevTimbre != timbre)
+        {
+            if(voice->prev2Left > 0)
+                StopNUUTEventTimbre(voice, voice->prev2Timbre);   // a fourth change in a row
+            voice->prev2Timbre = voice->prevTimbre;
+            voice->prev2Gain = NUUTEventTailGain(voice);
+            voice->prev2Len = static_cast<int>(0.08f * voice->sampleRate);
+            voice->prev2Left = voice->prev2Len;
+        }
+
+        // The new instrument may still be ringing as a tail: if it is still at
+        // full level it simply goes on, otherwise it starts from silence.
+        const bool newIsLoudTail = voice->prevLeft > 0 && voice->prevTimbre == timbre
+                                   && NUUTEventTailGain(voice) >= 1.0f;
+
+        // Everything that is not ringing any more is reset. The instrument that
+        // was playing is not cut: it rings out (a gong for 4 s, the others for
+        // 1 s) while the new one starts.
+        const NUUTEventTimbre all[5] = {NUUTEventTimbre::CrystalBell, NUUTEventTimbre::Gong,
+                                        NUUTEventTimbre::TribalDrum, NUUTEventTimbre::Flute,
+                                        NUUTEventTimbre::String};
+        for(const NUUTEventTimbre t : all)
+        {
+            if(t == old)
+                continue;
+            if(t == timbre)
+            {
+                if(newIsLoudTail)
+                    continue;
+                if(voice->prev2Left > 0 && voice->prev2Timbre == timbre)
+                    voice->prev2Left = 0;
+                StopNUUTEventTimbre(voice, t);
+                continue;
+            }
+            if(voice->prev2Left > 0 && t == voice->prev2Timbre)
+                continue;
+            StopNUUTEventTimbre(voice, t);
+        }
         voice->prevTimbre = old;
         voice->prevLeft = static_cast<int>(
             (old == NUUTEventTimbre::Gong ? 4.0f : 1.0f) * voice->sampleRate);
@@ -1979,6 +2103,52 @@ inline void BuildNUUTEventPhrase(NUUTEventVoice* voice, float rootLow)
     voice->phClock = 0;
 }
 
+// Builds the phrase of the current motif on the chord: the motif steps walk on
+// the scale of the chord (the same scale BuildNUUTEventPhrase uses).
+inline void BuildNUUTEventMotifPhrase(NUUTEventVoice* voice, float rootLow)
+{
+    const float sr = voice->sampleRate;
+    const float root = NUUTEventFoldFrequency(voice->chord[0], rootLow, 2.0f * rootLow);
+    bool inScale[12] = {};
+    static constexpr int BASE[6] = {0, 2, 4, 5, 7, 9};
+    for(int b : BASE)
+        inScale[b] = true;
+    for(int c = 0; c < 3; ++c)
+    {
+        int semi = static_cast<int>(roundf(12.0f * log2f(voice->chord[c] / voice->chord[0])));
+        semi = ((semi % 12) + 12) % 12;
+        inScale[semi] = true;
+    }
+    int steps[12];
+    int n = 0;
+    for(int semi = 0; semi < 12; ++semi)
+        if(inScale[semi])
+            steps[n++] = semi;
+
+    float t = 0.0f;
+    int count = 0;
+    for(int k = 0; k < voice->motifN && k < NUUTEventVoice::PHRASE_MAX; ++k)
+    {
+        const int st = voice->motifStep[k];
+        const int oct = st >= 0 ? st / n : -((-st + n - 1) / n);
+        const int semi = steps[st - oct * n] + 12 * oct;
+        float dur = voice->motifDur[k];
+        if(t + dur > 4.5f)
+            dur = fmaxf(0.3f, 4.5f - t);
+        voice->phFreq[k] = root * exp2f(static_cast<float>(semi) / 12.0f);
+        voice->phDur[k] = dur;
+        voice->phTime[k] = static_cast<std::size_t>(t * sr);
+        voice->phTrill[k] = voice->motifTrill && k == voice->motifN - 1 && dur >= 1.0f;
+        ++count;
+        t += dur * 0.85f;            // the next note starts a little early (legato)
+        if(t > 4.4f)
+            break;
+    }
+    voice->phCount = count;
+    voice->phIdx = 0;
+    voice->phClock = 0;
+}
+
 // Called once per sample while a phrase plays: true when the next note of
 // the phrase starts now (then freq, dur and trill describe it).
 inline bool NUUTEventPhraseTick(
@@ -2017,25 +2187,21 @@ inline float ProcessNUUTEventVoiceCurrent(
         {
             voice->bell.inversion = voice->inversion;
 #if NUUT_FLUTE_PHRASE
-            // Half of the time the bells play a melody of single notes with
-            // long and short rings; the other half the earlier burst of notes.
             if(trigger && voice->hasChord)
             {
-                voice->phRng = voice->phRng * 1664525u + 1013904223u;
-                const float pick = voice->phrasesOn
-                    ? static_cast<float>(voice->phRng >> 8) / 16777216.0f : 1.0f;
-                if(pick < 0.5f)
+                if(voice->melodyMode == 0)
                 {
-                    // A low or a high register, at random.
-                    BuildNUUTEventPhrase(voice, pick < 0.25f ? 330.0f : 660.0f);
-                    voice->bell.direct = true;
-                    trigger = false;
-                }
-                else
-                {
+                    // One bell, one note of the chord, rung long.
                     voice->phCount = 0;
-                    voice->bell.direct = false;
+                    voice->bell.direct = true;
+                    voice->bell.decayScale = 1.6f;
+                    voice->bell.singleVel = 0.9f;
+                    return ProcessNUUTEventBell(&voice->bell, true,
+                        NUUTEventFoldFrequency(voice->chord[voice->singleIndex % 3], 330.0f, 660.0f), nullptr);
                 }
+                BuildNUUTEventMotifPhrase(voice, voice->motifHigh ? 660.0f : 330.0f);
+                voice->bell.direct = true;
+                trigger = false;
             }
 
             float nf = frequency, nd = 0.0f;
@@ -2046,7 +2212,7 @@ inline float ProcessNUUTEventVoiceCurrent(
                 voice->bell.singleVel = 0.6f + 0.35f * fminf(1.0f, nd / 1.2f);
                 return ProcessNUUTEventBell(&voice->bell, true, nf, nullptr);
             }
-            if(voice->phCount > 0)
+            if(voice->phCount > 0 || voice->bell.direct)
                 return ProcessNUUTEventBell(&voice->bell, false, nf, nullptr);
             voice->bell.decayScale = 1.0f;
 #endif
@@ -2059,12 +2225,14 @@ inline float ProcessNUUTEventVoiceCurrent(
 
         case NUUTEventTimbre::Gong:
             voice->gong.strikeGain = voice->repeatGain;
+            voice->gong.maxStrokes = voice->melodyMode == 0 ? 1 : 3;
             return ProcessNUUTEventGong(
                 &voice->gong,
                 trigger,
                 voice->hasChord ? voice->chord[0] : frequency);
 
         case NUUTEventTimbre::TribalDrum:
+            voice->tribalDrum.maxStrokes = voice->melodyMode == 0 ? 1 : (voice->motifN >= 5 ? 3 : 2);
             return ProcessNUUTEventTribalDrum(
                 &voice->tribalDrum,
                 trigger,
@@ -2077,19 +2245,21 @@ inline float ProcessNUUTEventVoiceCurrent(
                 &voice->flute, trigger, frequency,
                 voice->hasChord ? voice->chord : nullptr, voice->originRatio);
 #else
-            if(trigger && (!voice->hasChord || !voice->phrasesOn))
+            if(trigger && (!voice->hasChord || voice->melodyMode == 0))
             {
+                // One long, soft note (no trill): the flute just sings along.
                 voice->phCount = 0;
-                voice->flute.direct = false;
-                voice->flute.blowSeconds = 1.8f;
-                return ProcessNUUTEventFlute(
-                    &voice->flute, true, frequency,
-                    voice->hasChord ? voice->chord : nullptr,
-                    voice->originRatio);
+                voice->flute.direct = true;
+                voice->flute.directTrill = false;
+                voice->flute.blowSeconds = 2.4f;
+                const float f = voice->hasChord
+                    ? NUUTEventFoldFrequency(voice->chord[voice->singleIndex % 3], 330.0f, 660.0f)
+                    : frequency;
+                return ProcessNUUTEventFlute(&voice->flute, true, f, nullptr, voice->originRatio);
             }
 
             if(trigger)
-                BuildNUUTEventPhrase(voice, 220.0f);
+                BuildNUUTEventMotifPhrase(voice, 220.0f);
 
             bool fire = false;
             float fireFreq = frequency;
@@ -2119,24 +2289,22 @@ inline float ProcessNUUTEventVoiceCurrent(
         {
             voice->string.inversion = voice->inversion;
 #if NUUT_FLUTE_PHRASE
-            // Half of the time the strings play a melody of single plucks
-            // (long and short notes); the other half the strum / spread.
             if(trigger && voice->hasChord)
             {
-                voice->phRng = voice->phRng * 1664525u + 1013904223u;
-                const float pick = voice->phrasesOn
-                    ? static_cast<float>(voice->phRng >> 8) / 16777216.0f : 1.0f;
-                if(pick < 0.5f)
+                if(voice->melodyMode == 0)
                 {
-                    BuildNUUTEventPhrase(voice, 196.0f);
-                    voice->string.direct = true;
-                    trigger = false;
-                }
-                else
-                {
+                    // One plucked string, one note of the chord.
                     voice->phCount = 0;
-                    voice->string.direct = false;
+                    voice->string.direct = true;
+                    voice->string.decayScale = 1.3f;
+                    voice->string.pluckVel = 0.9f;
+                    const int n = voice->phRr++ % static_cast<int>(NUUTEventString::NOTE_COUNT);
+                    return ProcessNUUTEventString(&voice->string, true,
+                        NUUTEventFoldFrequency(voice->chord[voice->singleIndex % 3], 196.0f, 392.0f), n, nullptr);
                 }
+                BuildNUUTEventMotifPhrase(voice, 196.0f);
+                voice->string.direct = true;
+                trigger = false;
             }
 
             float nf = frequency, nd = 0.0f;
@@ -2167,7 +2335,26 @@ inline float ProcessNUUTEventVoiceCurrent(
 }
 
 
-// The current instrument, plus the tail of the previous one while it rings.
+// One instrument, without a new trigger (a ringing tail).
+inline float ProcessNUUTEventTail(NUUTEventVoice* voice, NUUTEventTimbre t, float frequency)
+{
+    switch(t)
+    {
+        case NUUTEventTimbre::CrystalBell:
+            return ProcessNUUTEventBell(&voice->bell, false, frequency, nullptr);
+        case NUUTEventTimbre::Gong:
+            return ProcessNUUTEventGong(&voice->gong, false, frequency);
+        case NUUTEventTimbre::TribalDrum:
+            return ProcessNUUTEventTribalDrum(&voice->tribalDrum, false, frequency);
+        case NUUTEventTimbre::Flute:
+            return ProcessNUUTEventFlute(&voice->flute, false, frequency, nullptr, voice->originRatio);
+        case NUUTEventTimbre::String:
+            return ProcessNUUTEventString(&voice->string, false, frequency, -1, nullptr);
+    }
+    return 0.0f;
+}
+
+// The current instrument, plus the tails of the previous ones while they ring.
 inline float ProcessNUUTEventVoiceRaw(
     NUUTEventVoice* voice,
     bool trigger,
@@ -2180,25 +2367,27 @@ inline float ProcessNUUTEventVoiceRaw(
     if(voice->prevLeft > 0 && voice->prevTimbre != voice->timbre)
     {
         --voice->prevLeft;
-        switch(voice->prevTimbre)
-        {
-            case NUUTEventTimbre::CrystalBell:
-                out += ProcessNUUTEventBell(&voice->bell, false, frequency, nullptr);
-                break;
-            case NUUTEventTimbre::Gong:
-                out += ProcessNUUTEventGong(&voice->gong, false, frequency);
-                break;
-            case NUUTEventTimbre::TribalDrum:
-                out += ProcessNUUTEventTribalDrum(&voice->tribalDrum, false, frequency);
-                break;
-            case NUUTEventTimbre::Flute:
-                out += ProcessNUUTEventFlute(&voice->flute, false, frequency,
-                                             nullptr, voice->originRatio);
-                break;
-            case NUUTEventTimbre::String:
-                out += ProcessNUUTEventString(&voice->string, false, frequency, -1, nullptr);
-                break;
-        }
+        // The tail of the old instrument is still ringing when its time is up
+        // (a string after 1 s, a gong after 4 s): stopping it at once was a
+        // click. So it fades out over its last quarter of a second.
+        out += ProcessNUUTEventTail(voice, voice->prevTimbre, frequency)
+               * NUUTEventTailGain(voice);
+        if(voice->prevLeft == 0)
+            StopNUUTEventTimbre(voice, voice->prevTimbre);   // silent now: clean
+    }
+
+    if(voice->prev2Left > 0 && voice->prev2Timbre != voice->timbre)
+    {
+        --voice->prev2Left;
+        const float g = voice->prev2Gain * static_cast<float>(voice->prev2Left)
+                        / static_cast<float>(voice->prev2Len);
+        out += ProcessNUUTEventTail(voice, voice->prev2Timbre, frequency) * g;
+        if(voice->prev2Left == 0)
+            StopNUUTEventTimbre(voice, voice->prev2Timbre);
+    }
+    else
+    {
+        voice->prev2Left = 0;
     }
     return out;
 }

@@ -72,7 +72,7 @@ constexpr int kNumPads         = 10;
 constexpr int kNumMainVoices   = 3;
 constexpr int kNumExtraVoices  = 7;
 constexpr int kNumVoicesInUse  = kNumMainVoices + kNumExtraVoices;
-constexpr int kNumVoiceSlots   = 14;
+constexpr int kNumVoiceSlots   = 3;    // only the three main voices sound
 
 // Which planet each touch pad plays (pad 0..9 -> planet index).
 // Planet indices: 0 Mercury, 1 Venus, 2 Sun, 3 Mars, 4 Jupiter,
@@ -257,22 +257,229 @@ uint32_t melodyRng               = 2463534242u;
 bool AnyPadActive();
 
 // ============================================================
+// MELODY: MOTIFS THAT EVOLVE
+// Every pair of planets has its own motif (always the same for that pair and
+// aspect): a few steps on the scale of the chord, with long and short notes.
+// While the aspect lasts it comes back again and again, a little changed each
+// time (moved up or down, mirrored, backwards, a note more or less, another
+// rhythm), and now and then in its first form. How much it changes: the melody
+// amount (Shift + Transit fader) and the planet (Mercury a lot, Saturn little).
+// ============================================================
+struct Motif
+{
+    int n = 0;
+    int step[NUUTEventVoice::MOTIF_MAX] = {};
+    float dur[NUUTEventVoice::MOTIF_MAX] = {};
+    bool trill = false;
+    bool high = false;
+};
+Motif motifBase, motifNow;
+uint32_t motifRng = 1u;
+
+inline float MotifRand(uint32_t& r)
+{
+    r = r * 1664525u + 1013904223u;
+    return static_cast<float>(r >> 8) / 16777216.0f;
+}
+
+constexpr float kMotifLengths[5] = {0.30f, 0.30f, 0.45f, 0.60f, 0.90f};
+
+// The motif of a pair of planets in an aspect: always the same for that pair.
+void MotifBuild(int a, int b, int aspect)
+{
+    uint32_t r = 2166136261u ^ (static_cast<uint32_t>(a) * 16777619u)
+                 ^ (static_cast<uint32_t>(b) * 40503u) ^ (static_cast<uint32_t>(aspect + 1) * 2654435761u);
+    for(int i = 0; i < 3; i++)
+        MotifRand(r);
+    Motif& m = motifBase;
+    m.n = 3 + static_cast<int>(MotifRand(r) * 3.0f) % 3;          // 3..5 notes
+    int st = MotifRand(r) < 0.5f ? 0 : 2;
+    int dir = MotifRand(r) < 0.5f ? 1 : -1;
+    for(int k = 0; k < m.n; k++)
+    {
+        m.step[k] = st;
+        m.dur[k] = kMotifLengths[static_cast<int>(MotifRand(r) * 5.0f) % 5];
+        if(MotifRand(r) < 0.3f)
+            dir = -dir;
+        st += dir * (MotifRand(r) < 0.7f ? 1 : 2);
+        if(st < -2) { st = -1; dir = 1; }
+        if(st > 7)  { st = 6;  dir = -1; }
+    }
+    m.step[m.n - 1] = MotifRand(r) < 0.5f ? 0 : m.step[0];        // it comes home
+    m.dur[m.n - 1] = 1.3f + 0.5f * MotifRand(r);
+    m.trill = MotifRand(r) < 0.35f;
+    m.high  = MotifRand(r) < 0.5f;
+    motifNow = m;
+}
+
+// One change of the current motif. amount 0..1, maxLen = longest motif allowed.
+void MotifMutateOnce(Motif& m, float amount, int maxLen)
+{
+    const float r = MotifRand(motifRng);
+    if(r < 0.25f)
+    {
+        // Moved up or down along the scale.
+        const int d = (MotifRand(motifRng) < 0.5f ? -1 : 1) * (amount > 0.6f && MotifRand(motifRng) < 0.5f ? 2 : 1);
+        for(int k = 0; k < m.n; k++)
+            m.step[k] += d;
+    }
+    else if(r < 0.40f)
+    {
+        // Mirrored around its first note.
+        for(int k = 1; k < m.n; k++)
+            m.step[k] = 2 * m.step[0] - m.step[k];
+    }
+    else if(r < 0.52f)
+    {
+        // Backwards (the long last note stays at the end).
+        for(int i = 0, j = m.n - 2; i < j; i++, j--)
+        {
+            const int t = m.step[i]; m.step[i] = m.step[j]; m.step[j] = t;
+            const float u = m.dur[i]; m.dur[i] = m.dur[j]; m.dur[j] = u;
+        }
+    }
+    else if(r < 0.72f && m.n < maxLen)
+    {
+        // A note more: a neighbour of the note before it.
+        const int at = 1 + static_cast<int>(MotifRand(motifRng) * static_cast<float>(m.n - 1)) % (m.n - 1 > 0 ? m.n - 1 : 1);
+        for(int k = m.n; k > at; k--)
+        {
+            m.step[k] = m.step[k - 1];
+            m.dur[k] = m.dur[k - 1];
+        }
+        m.step[at] = m.step[at - 1] + (MotifRand(motifRng) < 0.5f ? 1 : -1) * (amount > 0.5f && MotifRand(motifRng) < 0.4f ? 2 : 1);
+        m.dur[at] = kMotifLengths[static_cast<int>(MotifRand(motifRng) * 3.0f) % 3];
+        m.n++;
+    }
+    else if(r < 0.84f && m.n > 3)
+    {
+        // A note less (never the last one).
+        const int at = static_cast<int>(MotifRand(motifRng) * static_cast<float>(m.n - 1)) % (m.n - 1);
+        for(int k = at; k < m.n - 1; k++)
+        {
+            m.step[k] = m.step[k + 1];
+            m.dur[k] = m.dur[k + 1];
+        }
+        m.n--;
+    }
+    else
+    {
+        // Another rhythm for one note.
+        const int at = static_cast<int>(MotifRand(motifRng) * static_cast<float>(m.n - 1)) % (m.n - 1 > 0 ? m.n - 1 : 1);
+        m.dur[at] = kMotifLengths[static_cast<int>(MotifRand(motifRng) * 5.0f) % 5];
+    }
+    // Keep it within a sensible range and let it end on a long note.
+    int lo = m.step[0], hi = m.step[0];
+    for(int k = 0; k < m.n; k++) { if(m.step[k] < lo) lo = m.step[k]; if(m.step[k] > hi) hi = m.step[k]; }
+    const int shift = lo < -3 ? -3 - lo : (hi > 10 ? 10 - hi : 0);
+    for(int k = 0; k < m.n; k++)
+        m.step[k] += shift;
+    if(m.dur[m.n - 1] < 1.0f)
+        m.dur[m.n - 1] = 1.2f;
+}
+
+// The motif for the next repeat: sometimes its first form, otherwise a few
+// changes on top of the last one (amount 0..1, var = how changeable the planet is).
+void MotifEvolve(float amount, float var)
+{
+    if(MotifRand(motifRng) < 0.2f)
+    {
+        motifNow = motifBase;
+        return;
+    }
+    const int maxLen = 4 + static_cast<int>(amount * 4.0f + 0.5f);   // 4..8 notes
+    const int changes = static_cast<int>(amount * var * 3.0f + MotifRand(motifRng));
+    for(int c = 0; c < changes; c++)
+        MotifMutateOnce(motifNow, amount, maxLen > NUUTEventVoice::MOTIF_MAX ? NUUTEventVoice::MOTIF_MAX : maxLen);
+}
+
+void MotifToVoice(NUUTEventVoice& v, const Motif& m)
+{
+    v.motifN = m.n;
+    for(int k = 0; k < m.n; k++)
+    {
+        v.motifStep[k] = m.step[k];
+        v.motifDur[k] = m.dur[k];
+    }
+    v.motifTrill = m.trill;
+    v.motifHigh = m.high;
+}
+
+// The pads are read in the main loop, the sound runs in the audio interrupt,
+// and both change the constellation (the pads add and remove planets, Celestia
+// rebuilds it). While a pad changes it, the audio interrupt waits a few
+// microseconds, so it never reads it half done.
+struct AudioLock
+{
+    uint32_t primask;
+    AudioLock() : primask(__get_PRIMASK()) { __disable_irq(); }
+    ~AudioLock() { __set_PRIMASK(primask); }
+};
+
+// Counts the audio blocks: the watchdog (see main) checks that it moves.
+volatile uint32_t audioBlocks = 0;
+
+// A knob with a second function while Shift is held. Each value is picked up
+// again only when the knob crosses it, so nothing jumps when Shift changes.
+struct ShiftKnob
+{
+    float normal;
+    float alt;
+    bool normalLocked = false;
+    bool altLocked    = true;
+    bool started      = false;
+    float lastRaw     = 0.0f;
+    ShiftKnob(float altStart) : normal(0.0f), alt(altStart) {}
+    void ShiftChanged(bool shift)
+    {
+        if(shift) altLocked = true;
+        else      normalLocked = true;
+    }
+    void Update(float raw, bool shift)
+    {
+        if(!started)
+        {
+            started = true;
+            normal  = raw;        // no jump at power-up
+            lastRaw = raw;
+        }
+        float& v    = shift ? alt : normal;
+        bool& locked = shift ? altLocked : normalLocked;
+        // Picked up when the knob is near the stored value, or has just
+        // passed over it (a quick turn can jump over the small window).
+        if(locked && (fabsf(raw - v) < 0.04f || (lastRaw - v) * (raw - v) <= 0.0f))
+            locked = false;
+        if(!locked)
+            v = raw;
+        lastRaw = raw;
+    }
+};
+ShiftKnob knobArc(0.5f);       // Shift: modulation amount (0.5 = as before)
+ShiftKnob knobKosmos(0.0f);    // Shift: arpeggio pattern
+ShiftKnob knobCelestia(0.5f);  // Shift: arpeggio speed
+
+// ARPEGGIO: the voices of the planets play one at a time, in turn, also an
+// octave up. Keeping the Hold pad down for half a second turns it on and off.
+volatile bool arpOn = false;
+volatile bool arpLed = false;
+
+// ============================================================
 // PAD TOUCH CALLBACK
 // ============================================================
 
-void OnPadTouch(uint16_t pad)
-{
-    // Pad 11 toggles Hold mode.
-    if(pad == kHoldPad && shiftHeld)
-    {
-        skyFrozen = !skyFrozen;
-#if NUUT_MIDI
-        nuutMidi.Freeze(skyFrozen);
-#endif
-        return;
-    }
+// HOLD PAD (pad 11):
+//   short touch           Hold on / off (when the pad is let go)
+//   touch and keep ~0.5 s the arpeggio on / off (Hold stays as it is)
+//   Shift + touch         Freeze the sky
+// So Hold and the arpeggio can be on together: the arpeggio then goes on
+// by itself when the hands leave the pads.
+volatile bool     holdPadDown     = false;
+volatile bool     holdPadLongDone = false;
+volatile uint32_t holdPadSince    = 0;
+constexpr uint32_t kHoldLongBlocks = 500;   // audio blocks of 1 ms
 
-    if(pad == kHoldPad)
+void ToggleHold()
+{
     {
         holdEnabled = !holdEnabled;
 #if NUUT_MIDI
@@ -285,6 +492,7 @@ void OnPadTouch(uint16_t pad)
         else
         {
             // Disabling Hold releases every selected planet.
+            AudioLock lock;
             for(uint16_t i = 0; i < kNumPads; i++)
             {
                 padStates[i] = false;
@@ -292,6 +500,26 @@ void OnPadTouch(uint16_t pad)
             }
             hw.SetLed(false);
         }
+    }
+}
+
+void OnPadTouch(uint16_t pad)
+{
+    if(pad == kHoldPad && shiftHeld)
+    {
+        skyFrozen = !skyFrozen;
+#if NUUT_MIDI
+        nuutMidi.Freeze(skyFrozen);
+#endif
+        return;
+    }
+
+    if(pad == kHoldPad)
+    {
+        // Decided when the pad is let go (short) or after half a second (long).
+        holdPadDown     = true;
+        holdPadLongDone = false;
+        holdPadSince    = audioBlocks;
         return;
     }
 
@@ -315,9 +543,12 @@ void OnPadTouch(uint16_t pad)
         // Touching a planet that is already held lets it go.
         if(holdEnabled && padStates[planet])
         {
-            padStates[planet] = false;
-            constellation.ReleasePlanet(planet);
-            hw.SetLed(AnyPadActive());
+            {
+                AudioLock lock;
+                padStates[planet] = false;
+                constellation.ReleasePlanet(planet);
+            }
+            hw.SetLed(true);   // Hold is still on: the LED stays lit
             return;
         }
 
@@ -339,15 +570,19 @@ void OnPadTouch(uint16_t pad)
 
             if(held >= kNumMainVoices && oldest >= 0)
             {
+                AudioLock lock;
                 padStates[oldest] = false;
                 constellation.ReleasePlanet(oldest);
             }
         }
 
-        padOrder[planet] = ++padOrderCounter;
-        padStates[planet] = true;
+        {
+            AudioLock lock;
+            padOrder[planet] = ++padOrderCounter;
+            padStates[planet] = true;
+            constellation.AssignPlanet(planet);
+        }
         hw.SetLed(true);
-        constellation.AssignPlanet(planet);
     }
 }
 
@@ -357,6 +592,14 @@ void OnPadTouch(uint16_t pad)
 
 void OnPadRelease(uint16_t pad)
 {
+    if(pad == kHoldPad)
+    {
+        if(holdPadDown && !holdPadLongDone)
+            ToggleHold();              // a short touch
+        holdPadDown = false;
+        return;
+    }
+
     if(pad == kShiftPad)
     {
         shiftHeld = false;
@@ -375,8 +618,11 @@ void OnPadRelease(uint16_t pad)
         if(holdEnabled)
             return;
 
-        padStates[planet] = false;
-        constellation.ReleasePlanet(planet);
+        {
+            AudioLock lock;
+            padStates[planet] = false;
+            constellation.ReleasePlanet(planet);
+        }
         hw.SetLed(AnyPadActive());
     }
 }
@@ -412,14 +658,6 @@ void AudioCallback(AudioHandle::InputBuffer in,
     // PRIMARY CONTROLS
     // --------------------------------------------------------
     const float originValue = knobs.s31().Process();
-    const float arcValue    = knobs.s33().Process();
-
-    // How fast origin / Kosmos / arc are being turned: the crystals use it
-    // to stop their echoes from repeating a gliding note as a staircase.
-    static float lastKosmos = 0.0f;
-    const float kosmosNow   = knobs.s32().Process();
-    const float kosmosMoved = fabsf(kosmosNow - lastKosmos);
-    lastKosmos = kosmosNow;
 
     const float sampleRate = hw.AudioSampleRate();
     const float blockSeconds = static_cast<float>(size) / sampleRate;
@@ -451,7 +689,29 @@ void AudioCallback(AudioHandle::InputBuffer in,
             transitLocked = true;
         }
         lastShift = shift;
+        knobArc.ShiftChanged(shift);
+        knobKosmos.ShiftChanged(shift);
+        knobCelestia.ShiftChanged(shift);
     }
+
+    // Knobs with a second function on Shift (picked up again when crossed):
+    //   Arc      : envelope          / Shift: amount of automatic modulation
+    //   Kosmos   : chord             / Shift: pattern of the arpeggio
+    //   Celestia : extra voices      / Shift: speed of the arpeggio
+    knobArc.Update(knobs.s33().Process(), shift);
+    knobKosmos.Update(knobs.s32().Process(), shift);
+    knobCelestia.Update(knobs.s30().Process(), shift);
+    const float arcValue    = knobArc.normal;
+    const float kosmosNow   = knobKosmos.normal;
+    const float modAmount   = knobArc.alt;        // 0 none, 0.5 as before, 1 a lot
+    const float arpPattern  = knobKosmos.alt;
+    const float arpSpeed    = knobCelestia.alt;
+
+    // How fast origin / Kosmos / arc are being turned: the crystals use it
+    // to stop their echoes from repeating a gliding note as a staircase.
+    static float lastKosmos = 0.0f;
+    const float kosmosMoved = fabsf(kosmosNow - lastKosmos);
+    lastKosmos = kosmosNow;
 
     // --------------------------------------------------------
     // TRANSIT CONTROL
@@ -519,9 +779,11 @@ void AudioCallback(AudioHandle::InputBuffer in,
                 speed = transit.LingerFactor(aspectMask);
             transitPosition += blockSeconds / cycle * speed;
         }
-        while(transitPosition >= kTransitWrap)
-            transitPosition -= kTransitWrap;
-        while(transitPosition < 0.0)
+        // fmod instead of a loop: a broken value can never hang the audio.
+        if(!std::isfinite(transitPosition))
+            transitPosition = 0.0;
+        transitPosition = std::fmod(transitPosition, kTransitWrap);
+        if(transitPosition < 0.0)
             transitPosition += kTransitWrap;
     }
     transit.SetPosition(transitPosition);
@@ -529,7 +791,7 @@ void AudioCallback(AudioHandle::InputBuffer in,
     // --------------------------------------------------------
     // CONSTELLATION CONTROL
     // --------------------------------------------------------
-    const float constellationValue = knobs.s30().Process();
+    const float constellationValue = knobCelestia.normal;
     constellation.SetConstellation(constellationValue);
 
     // --------------------------------------------------------
@@ -635,6 +897,16 @@ void AudioCallback(AudioHandle::InputBuffer in,
             eventVoice.inversion = kPersona[melodyLastB].voicing;
 
             SetNUUTEventTimbre(&eventVoice, sp->timbre);
+
+            // How the event plays its notes (melody amount, Shift + Transit):
+            //   bottom (< 0.12): one single note, once;
+            //   low (< 0.35): single notes, repeated now and then;
+            //   from the middle up: the motif of this pair of planets.
+            eventVoice.melodyMode  = melodyFader < 0.35f ? 0 : 1;
+            eventVoice.singleIndex = 0;
+            MotifBuild(melodyLastA, melodyLastB, melodyLastAspect);
+            MotifToVoice(eventVoice, motifNow);
+
             // A single-note event (the gong) uses only the root.
             if(sp->singleNote)
                 eventBellFrequency = melodyNotes[0];
@@ -659,7 +931,7 @@ void AudioCallback(AudioHandle::InputBuffer in,
     // The gong repeats its gesture once, after 8 s; the other instruments go
     // on for as long as the aspect lasts.
     const bool lastIsGong = melodyActive && GetAspectProfile(melodyLastAspect)->singleNote;
-    if(melodyActive && !startDeferred && anyPadActive && melodyFader > 0.03f
+    if(melodyActive && !startDeferred && anyPadActive && melodyFader >= 0.12f
        && (!lastIsGong || gongRepeats < 1))
     {
         melodyTimer -= blockSeconds;
@@ -704,14 +976,28 @@ void AudioCallback(AudioHandle::InputBuffer in,
                 melodyTimer = kGestureSeconds[melodyLastAspect] * 0.6f + gap;
             else
             {
+                // The notes of the repeat.
+                eventVoice.melodyMode = melodyFader < 0.35f ? 0 : 1;
+                if(eventVoice.melodyMode == 0)
+                {
+                    // Single notes: the same one, or another note of the chord.
+                    if(r2 < 0.5f)
+                        eventVoice.singleIndex = static_cast<int>(r3 * 3.0f) % 3;
+                }
+                else
+                {
+                    const float amount = (melodyFader - 0.35f) / 0.65f;
+                    float var = 1.15f - 0.28f * pa.period + 0.2f * pa.irregular;
+                    var = var < 0.3f ? 0.3f : (var > 1.0f ? 1.0f : var);
+                    MotifEvolve(amount, var);
+                    MotifToVoice(eventVoice, motifNow);
+                }
                 eventBellTriggerPending = true;
                 sinceEvent = 0.0f;
             }
         }
     }
     eventTouch += 0.05f * (eventTouchTarget - eventTouch);
-    // Melody at zero: the events play their old single gesture, once.
-    eventVoice.phrasesOn = melodyFader > 0.03f;
 
     // --------------------------------------------------------
     // SOUND CONTROLS
@@ -775,13 +1061,47 @@ void AudioCallback(AudioHandle::InputBuffer in,
 
     alchemySmoothed   += 0.012f * (alchemyFader - alchemySmoothed);
     morphSmoothedMain += 0.012f * (morphFader - morphSmoothedMain);
-    const float Alchemy = 0.2f + 0.8f * alchemySmoothed;
+    // --------------------------------------------------------
+    // THE SIGN OF THE ROOT PLANET colours the sound while it stays there
+    // (fire bright and quick, earth dark and still, air echo and width,
+    // water reverb and a swaying movement). The colours glide into each other
+    // in a couple of seconds when the planet changes sign.
+    // --------------------------------------------------------
+    static float elemW[4] = {0.0f, 0.0f, 0.0f, 0.0f};   // fire, earth, air, water
+    int rootPlanet = -1;
+    for(int v = 0; v < kNumMainVoices; v++)
+        if(constellation.GetRole(v) == 0)
+            rootPlanet = constellation.GetPlanet(v);
+    {
+        const int elem = (rootPlanet >= 0 && rootPlanet < 10 && anyPadActive)
+            ? (static_cast<int>(transit.GetPosition(rootPlanet) / 30.0f) % 12) % 4 : -1;
+        const float k = blockSeconds / 2.0f;
+        for(int e = 0; e < 4; e++)
+            elemW[e] += k * ((e == elem ? 1.0f : 0.0f) - elemW[e]);
+    }
+    const float signAmt = fminf(1.0f, 2.0f * modAmount);   // Shift + Arc: 0 = off
+
+    // ALCHEMY BREATHES ON ITS OWN around the fader (Shift + Arc = how far).
+    // Its speed follows the root planet (Moon and Mercury quick, Saturn and
+    // Pluto very slow), faster in fire, slower in earth, wider in water.
+    static float alchemyLfoPhase = 0.0f;
+    {
+        const float period = rootPlanet >= 0 && rootPlanet < 10 ? kPersona[rootPlanet].period : 1.0f;
+        const float rate = 0.08f / period * (1.0f + 0.6f * elemW[0] * signAmt - 0.4f * elemW[1] * signAmt);
+        alchemyLfoPhase += blockSeconds * rate;
+        if(alchemyLfoPhase >= 1.0f)
+            alchemyLfoPhase -= 1.0f;
+    }
+    const float alchemyDepth = 0.25f * 2.0f * modAmount * (1.0f + 0.4f * elemW[3] * signAmt);
+    const float alchemyMoved = fminf(1.0f, fmaxf(0.0f,
+        alchemySmoothed + alchemyDepth * FastSin01(alchemyLfoPhase)));
+    const float Alchemy = 0.2f + 0.8f * alchemyMoved;
     // Fader all up = sine, all down = saw.
     const float waveMorph = 1.0f - morphSmoothedMain;
     ethereal.SetAlchemy(Alchemy);
     // FM + brightness amount: starts gently a little below the top of the
     // fader (at 65%) and rises smoothly (smoothstep) to 1 at the very bottom.
-    const float bLin = fminf(1.0f, fmaxf(0.0f, (0.65f - alchemySmoothed) / 0.65f));
+    const float bLin = fminf(1.0f, fmaxf(0.0f, (0.65f - alchemyMoved) / 0.65f));
     const float brightRaw = bLin * bLin * (3.0f - 2.0f * bLin);
     // The high shelf (air) adds partials that do not match
     // between different notes: with two or three pads together they rub and
@@ -799,7 +1119,7 @@ void AudioCallback(AudioHandle::InputBuffer in,
     const float fmScale = 1.0f;
     const float Bright   = brightRaw * brightScale;
     const float BrightFm = brightRaw * fmScale;
-    ethereal.SetBrightness(Bright);
+    // (ethereal.SetBrightness is called further down, with the sign ingresses)
 
     const float crystalRefraction = knobs.s34().Process();
     const float crystalRadiance   = crystalRefraction;
@@ -859,13 +1179,24 @@ void AudioCallback(AudioHandle::InputBuffer in,
             kosmosZone = z;
         }
     }
-    // Frequency ratios that put voices 2 and 3 on their chord degrees.
-    const float kosmosRootHz = voices[0].frequency;
+    // The companions follow the chord of Kosmos (as on the web page).
+    constellation.SetKosmosZone(kosmosZone);
+
+    // Frequency ratios that put the other two voices on their chord degrees.
+    // The root is the planet pressed first (its voice slot can be any of the three).
+    int rootSlot = 0;
+    for(int v = 0; v < kNumMainVoices; v++)
+        if(constellation.GetRole(v) == 0)
+            rootSlot = v;
+    const float kosmosRootHz = voices[rootSlot].frequency;
     float kosmosRatio[kNumMainVoices] = {1.0f, 1.0f, 1.0f};
-    kosmosRatio[1] = KosmosDegreeRatio(kosmosRootHz, voices[1].frequency,
-                                       kosmosZone, 0);
-    kosmosRatio[2] = KosmosDegreeRatio(kosmosRootHz, voices[2].frequency,
-                                       kosmosZone, 1);
+    for(int v = 0; v < kNumMainVoices; v++)
+    {
+        const int role = constellation.GetRole(v);
+        if(role == 1 || role == 2)
+            kosmosRatio[v] = KosmosDegreeRatio(kosmosRootHz, voices[v].frequency,
+                                               kosmosZone, role - 1);
+    }
 
     const bool eventTrigger = eventBellTriggerPending && anyPadActive;
     eventBellTriggerPending = false;
@@ -886,6 +1217,104 @@ void AudioCallback(AudioHandle::InputBuffer in,
         const int planet = constellation.GetPlanet(v);
         mainGate[v]      = (planet != -1) && padStates[planet];
     }
+
+    // --------------------------------------------------------
+    // ARPEGGIO
+    // The notes of the chord (the planets you play and their silent
+    // companions) sound one at a time, also an octave up.
+    //   Shift + Celestia: speed, 0.5 to 8 notes per second;
+    //   Shift + Kosmos  : pattern - up, down, up and down, at random;
+    //   Arc             : soft (long) or dry (short) notes.
+    // With Hold on the arpeggio keeps going on its own (latch).
+    // --------------------------------------------------------
+    static float arpPhase    = 1.0f;
+    static float arpGateLeft = 0.0f;
+    static int   arpStep     = 0;
+    static int   arpDir      = 1;
+    static int   arpVoice    = -1;
+    static float arpOct[kNumMainVoices] = {1.0f, 1.0f, 1.0f};
+    static uint32_t arpRng   = 777u;
+    if(arpOn && anyPadActive)
+    {
+        // The notes: every main voice that has a planet, from low to high,
+        // then the same an octave up.
+        int order[kNumMainVoices];
+        float pitch[kNumMainVoices];
+        int n = 0;
+        for(int v = 0; v < kNumMainVoices; v++)
+            if(constellation.GetPlanet(v) != -1)
+            {
+                order[n] = v;
+                pitch[n] = voices[v].frequency * kosmosRatio[v];
+                n++;
+            }
+        for(int a = 0; a < n; a++)
+            for(int b = a + 1; b < n; b++)
+                if(pitch[b] < pitch[a])
+                {
+                    const float tp = pitch[a]; pitch[a] = pitch[b]; pitch[b] = tp;
+                    const int to = order[a]; order[a] = order[b]; order[b] = to;
+                }
+        const int steps = 2 * n;
+
+        const float rate = 0.5f * exp2f(4.0f * arpSpeed);      // notes per second
+        arpPhase += blockSeconds * rate;
+        arpGateLeft -= blockSeconds;
+        if(arpPhase >= 1.0f && steps > 0)
+        {
+            arpPhase -= floorf(arpPhase);
+            const int pattern = static_cast<int>(arpPattern * 3.999f);   // 0..3
+            if(pattern == 0)
+                arpStep = (arpStep + 1) % steps;
+            else if(pattern == 1)
+                arpStep = (arpStep - 1 + steps) % steps;
+            else if(pattern == 2)
+            {
+                if(steps > 1)
+                {
+                    if(arpStep + arpDir >= steps || arpStep + arpDir < 0)
+                        arpDir = -arpDir;
+                    arpStep += arpDir;
+                }
+                else
+                    arpStep = 0;
+            }
+            else
+            {
+                arpRng = arpRng * 1664525u + 1013904223u;
+                int next = static_cast<int>((arpRng >> 8) % static_cast<uint32_t>(steps));
+                if(next == arpStep && steps > 1)
+                    next = (next + 1) % steps;
+                arpStep = next;
+            }
+            if(arpStep >= steps)
+                arpStep = 0;
+            const int v = order[arpStep % n];
+            const float oct = arpStep >= n ? 2.0f : 1.0f;
+            if(oct != arpOct[v])
+            {
+                // A new octave starts on the note at once (no glide).
+                arpOct[v] = oct;
+                voices[v].smoothedFrequency = voices[v].frequency * kosmosRatio[v] * oct;
+            }
+            arpVoice    = v;
+            arpGateLeft = 0.55f / rate;                             // note length
+        }
+        for(int v = 0; v < kNumMainVoices; v++)
+            mainGate[v] = (v == arpVoice) && arpGateLeft > 0.0f;
+        arpLed = arpGateLeft > 0.0f;
+    }
+    else
+    {
+        arpPhase = 1.0f;                                            // first note at once
+        arpGateLeft = 0.0f;
+        arpLed = false;
+        if(!arpOn)
+            for(int v = 0; v < kNumMainVoices; v++)
+                arpOct[v] = 1.0f;
+    }
+    // In the arpeggio Arc gives shorter envelopes (0.03 to 0.27 s attack).
+    const float voiceArc = arpOn ? arcValue * 0.2f : arcValue;
 
     // Entry swell: a Celestia voice that has just come in is louder for
     // about a second, so its arrival is heard, then settles to its level.
@@ -948,15 +1377,55 @@ void AudioCallback(AudioHandle::InputBuffer in,
     float eventModRate  = 0.0f;
     float eventModDepth = 0.0f;
 
+    // Shift + Arc sets how much all the automatic movement does: 0 = none,
+    // the middle = as before, all the way up = twice as much.
+    const float modScale = 2.0f * modAmount;
     if(anyPadActive)
     {
         const AspectProfile* modProfile = GetAspectProfile(currentAspect);
         if(modProfile != nullptr)
         {
             eventModRate  = modProfile->modRateHz;
-            eventModDepth = modProfile->modDepth;
+            eventModDepth = modProfile->modDepth * modScale;
         }
     }
+
+    // SIGN INGRESSES: when a planet you play enters a new sign, the sound takes
+    // the colour of its element for a few seconds:
+    //   fire (Aries, Leo, Sagittarius)      brighter
+    //   earth (Taurus, Virgo, Capricorn)    darker events
+    //   air (Gemini, Libra, Aquarius)       more echo
+    //   water (Cancer, Scorpio, Pisces)     more reverb
+    // At most one every 1.5 s; Shift + Arc sets how strong (0 = off).
+    static int   signOf[10] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+    static float ingressEnv  = 0.0f;
+    static int   ingressElem = 0;
+    static float sinceIngress = 99.0f;
+    sinceIngress += blockSeconds;
+    for(int v = 0; v < kNumMainVoices; v++)
+    {
+        const int p = constellation.GetPlanet(v);
+        if(p < 0 || p >= 10 || !padStates[p])
+            continue;
+        const int sign = static_cast<int>(transit.GetPosition(p) / 30.0f) % 12;
+        if(signOf[p] >= 0 && sign != signOf[p] && sinceIngress > 1.5f && modAmount > 0.02f)
+        {
+            ingressEnv   = 1.0f;
+            ingressElem  = sign % 4;          // 0 fire, 1 earth, 2 air, 3 water
+            sinceIngress = 0.0f;
+        }
+        signOf[p] = sign;
+    }
+    ingressEnv *= expf(-blockSeconds / 1.2f);  // fades in a few seconds
+    const float ingress = ingressEnv * fminf(1.0f, modScale);
+    const float ingFire  = ingressElem == 0 ? ingress : 0.0f;
+    const float ingEarth = ingressElem == 1 ? ingress : 0.0f;
+    const float ingAir   = ingressElem == 2 ? ingress : 0.0f;
+    const float ingWater = ingressElem == 3 ? ingress : 0.0f;
+    // The ingress swell on top of the steady colour of the sign.
+    ethereal.SetEchoBoost(fminf(1.0f, ingAir + 0.4f * elemW[2] * signAmt));
+    ethereal.SetBrightness(fminf(1.0f, Bright + 0.6f * ingFire + 0.25f * elemW[0] * signAmt));
+    const float reverbWet = kReverbWetGain * (1.0f + 1.2f * ingWater + 0.5f * elemW[3] * signAmt);
 
     // Brightness of the event breathes too. When there is no aspect the
     // last setting stays, so a ringing tail does not jump.
@@ -965,8 +1434,9 @@ void AudioCallback(AudioHandle::InputBuffer in,
     {
         SetNUUTEventBrightness(&eventVoice,
                                brightProfile->brightRateHz,
-                               brightProfile->brightDepthOct,
-                               brightProfile->brightCeilingHz);
+                               brightProfile->brightDepthOct * fminf(modScale, 1.6f),
+                               brightProfile->brightCeilingHz
+                                   * (1.0f - 0.6f * ingEarth) * (1.0f - 0.35f * elemW[1] * signAmt));
     }
 
     float lfoAmp = 1.0f;
@@ -996,6 +1466,9 @@ void AudioCallback(AudioHandle::InputBuffer in,
     // --------------------------------------------------------
     static float micPeak = 0.0f;
     static float micGate = 0.0f;
+    static bool audioBroken = false;
+    static float revInL = 0.0f, revInR = 0.0f;
+    static float revPrevL = 0.0f, revPrevR = 0.0f, revCurL = 0.0f, revCurR = 0.0f;
     const float refFrequency = voices[0].frequency;
     (void)refFrequency; 
 
@@ -1043,9 +1516,9 @@ void AudioCallback(AudioHandle::InputBuffer in,
                                       0.0f,
                                       &aspect,
                                       originRatio,
-                                      arcValue,
+                                      voiceArc,
                                       Alchemy,
-                                      kosmosRatio[v],
+                                      kosmosRatio[v] * arpOct[v],
                                       v,
                                       voices[0].frequency,
                                       nullptr,
@@ -1128,10 +1601,28 @@ void AudioCallback(AudioHandle::InputBuffer in,
         float reverbOutR = 0.0f;
         if(kEnableReverb)
         {
-            reverb.Process(outputL, outputR, &reverbOutL, &reverbOutR);
+            // The reverb runs at half the sample rate (24 kHz): its tail is
+            // filtered at 7 kHz anyway, and it halves its cost, the biggest of
+            // all. Two samples in, one reverb step, output glided in between.
+            revInL += outputL;
+            revInR += outputR;
+            if(i & 1u)
+            {
+                revPrevL = revCurL;
+                revPrevR = revCurR;
+                reverb.Process(revInL * 0.5f, revInR * 0.5f, &revCurL, &revCurR);
+                revInL = revInR = 0.0f;
+                reverbOutL = 0.5f * (revPrevL + revCurL);
+                reverbOutR = 0.5f * (revPrevR + revCurR);
+            }
+            else
+            {
+                reverbOutL = revCurL;
+                reverbOutR = revCurR;
+            }
 
-            outputL = outputL * kReverbDryGain + reverbOutL * kReverbWetGain;
-            outputR = outputR * kReverbDryGain + reverbOutR * kReverbWetGain;
+            outputL = outputL * kReverbDryGain + reverbOutL * reverbWet;
+            outputR = outputR * kReverbDryGain + reverbOutR * reverbWet;
         }
 
         PROF_END(6);
@@ -1139,9 +1630,35 @@ void AudioCallback(AudioHandle::InputBuffer in,
         // ----------------------------------------------------
         // OUTPUT STAGE
         // ----------------------------------------------------
-        out[0][i] = FastTanh(outputL * kOutputGain);
-        out[1][i] = FastTanh(outputR * kOutputGain);
+        float oL = FastTanh(outputL * kOutputGain);
+        float oR = FastTanh(outputR * kOutputGain);
+        // A broken number (NaN) would silence the Touch for good: it stays in
+        // the echo and reverb loops. Output silence and clean up after the block.
+        if(!(oL == oL) || !(oR == oR))
+        {
+            oL = oR = 0.0f;
+            audioBroken = true;
+        }
+        out[0][i] = oL;
+        out[1][i] = oR;
     }
+
+    if(audioBroken)
+    {
+        // Start the effects and the event voice again from silence.
+        audioBroken = false;
+        ethereal.Init(sampleRate);
+        reverb.Init(sampleRate * 0.5f);
+        reverb.SetFeedback(kReverbFeedback);
+        reverb.SetLpFreq(kReverbLpHz);
+        crystals.Init(sampleRate);
+        const NUUTEventTimbre keep = eventVoice.timbre;
+        InitNUUTEventVoice(&eventVoice, sampleRate);
+        eventVoice.timbre = keep;
+        for(int v = 0; v < kNumMainVoices; v++)
+            InitNUUTModalResonator(&voices[v].resonator, sampleRate);
+    }
+    ++audioBlocks;
 
 #if NUUT_CPU_LOG
     for(int k = 0; k < prof::kN; k++)
@@ -1200,7 +1717,7 @@ int main()
     InitNUUTEventVoice(&eventVoice, sampleRate);
     new(etherealMem) EtherealStage();
     ethereal.Init(sampleRate);
-    const int reverbInitStatus = reverb.Init(sampleRate);
+    const int reverbInitStatus = reverb.Init(sampleRate * 0.5f);   // runs at 24 kHz
 
     if(reverbInitStatus != 0)
     {
@@ -1241,12 +1758,43 @@ int main()
 #endif
     hw.StartAudio(AudioCallback);
 
+    // WATCHDOG: if the sound stops (a crash or a hang), the Touch restarts by
+    // itself after about 2 seconds instead of staying on a fixed noise.
+    // It is fed below only while the audio blocks keep coming.
+    IWDG1->KR  = 0xCCCC;     // start
+    IWDG1->KR  = 0x5555;     // allow the settings
+    IWDG1->PR  = 4;          // 32 kHz / 64 = 500 Hz
+    IWDG1->RLR = 1000;       // 1000 / 500 Hz = 2 s
+    while(IWDG1->SR != 0) {}
+    IWDG1->KR  = 0xAAAA;     // feed
+    uint32_t lastAudioBlocks = audioBlocks;
+
 #if NUUT_CPU_LOG
     int logCounter = 0;
 #endif
     while(true)
     {
+        if(audioBlocks != lastAudioBlocks)
+        {
+            lastAudioBlocks = audioBlocks;
+            IWDG1->KR = 0xAAAA;   // the sound is running: feed the watchdog
+        }
         pads.Process();
+        // Hold pad kept down for half a second: the arpeggio on / off.
+        if(holdPadDown && !holdPadLongDone && audioBlocks - holdPadSince >= kHoldLongBlocks)
+        {
+            holdPadLongDone = true;
+            arpOn = !arpOn;
+            if(!arpOn)
+                hw.SetLed(holdEnabled || AnyPadActive());
+        }
+        // With the arpeggio on, the LED blinks with its notes.
+        static bool arpWasOn = false;
+        if(arpOn)
+            hw.SetLed(arpLed);
+        else if(arpWasOn)
+            hw.SetLed(holdEnabled || AnyPadActive());
+        arpWasOn = arpOn;
 #if NUUT_MIDI
         static int mt = 0;
         if(++mt >= 5)
