@@ -7,16 +7,6 @@ Inspired by celestial harmony, planetary motion, astrological aspects and crysta
 - Web interface (follows your Touch live): <https://ametistawaves.com/nuut/>
 - Manual (PDF): <https://ametistawaves.com/nuut/Nuut-Manual-v0.4.pdf>
 
-## What's new in v0.4
-
-- **Arpeggio**: keep Hold (P11) pressed for half a second. The notes of the chord play one at a time, then an octave up
-- **Melody** from one single note (to play along with other instruments) to motifs that evolve
-- **Modulation** (Shift + Arc): how much the sound moves by itself
-- **Alchemy breathes** slowly around the fader position, at the pace of the root planet
-- **The signs**: the sign of the root planet colours the sound, and a planet entering a new sign brings a short swell of its element
-- Cleaner, lighter events with softer tails, lower CPU, and a watchdog: the Touch restarts by itself if the sound ever stops
-- The web page plays like the firmware, and follows the arpeggio and the Shift layer of the Touch
-
 ## Video
 
 [![NUUT on the Synthux Academy Touch 2](https://img.youtube.com/vi/MZNOIBfPbqk/hqdefault.jpg)](https://www.youtube.com/watch?v=MZNOIBfPbqk)
