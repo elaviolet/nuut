@@ -1139,6 +1139,10 @@ void AudioCallback(AudioHandle::InputBuffer in,
     g_nuutMidiState.ctrl[7] = alchemyFader;
     g_nuutMidiState.melody  = melodyFader;
     g_nuutMidiState.morph   = morphFader;
+    g_nuutMidiState.arpOn      = arpOn;
+    g_nuutMidiState.modAmount  = modAmount;
+    g_nuutMidiState.arpPattern = arpPattern;
+    g_nuutMidiState.arpSpeed   = arpSpeed;
     {
         // Cycle number first, then the fraction (the page combines them).
         const double whole = floor(transitPosition);

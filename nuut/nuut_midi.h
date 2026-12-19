@@ -6,6 +6,8 @@
 //       CC30 Celestia, 31 Origin, 32 Kosmos, 33 Arc, 34 Refraction, 35 Crystal mix,
 //       36 Transit, 37 Alchemy, 38 melody, 39 morph, CC40 crystal switch (0/64/127),
 //       CC41 transit mode (0 Linger, 64 Off, 127 On), CC42+CC74 sky position (14 bit)
+//       CC44 arpeggio (0 off, 127 on), CC45 modulation (Shift + Arc),
+//       CC46 arpeggio pattern (Shift + Kosmos), CC47 arpeggio speed (Shift + Celestia)
 //  ch2  CC20 aspect (0 none, 1..5), CC21 planet A, CC22 planet B, CC23 proximity
 #include "daisy_seed.h"
 #include "hid/midi.h"
@@ -28,6 +30,10 @@ struct NuutMidiState
     volatile float morph        = 1.f;  // CC39 (Shift + Alchemy fader)
     volatile float transitPos   = 0.f;  // 0..1 position inside the cycle: CC42 (MSB) + CC74 (LSB)
     volatile int   transitCycle = 0;    // whole cycle number 0..127: CC43
+    volatile bool  arpOn        = false; // CC44 (0 / 127)
+    volatile float modAmount    = 0.5f;  // CC45 (Shift + Arc)
+    volatile float arpPattern   = 0.f;   // CC46 (Shift + Kosmos)
+    volatile float arpSpeed     = 0.5f;  // CC47 (Shift + Celestia)
 };
 extern NuutMidiState g_nuutMidiState;
 
@@ -72,6 +78,7 @@ class NuutMidi
                 for(int i = 0; i < 8; i++) lastCtrl_[i] = 255;
                 lastCrystal_ = 255; lastTm_ = 255; lastMelody_ = 255; lastMorph_ = 255;
                 lastPos_ = -1; lastCycle_ = 255;
+                lastArp_ = 255; for(int i = 0; i < 3; i++) lastAlt_[i] = 255;
                 Send(0x90, 46, 0);
                 Send(0x90, 47, hold_ ? 100 : 0);
                 Send(0x90, 48, freeze_ ? 100 : 0);
@@ -97,6 +104,17 @@ class NuutMidi
                 lastPos_ = t14;
                 Send(0xB0, 74, (uint8_t)(t14 & 0x7F));
                 Send(0xB0, 42, (uint8_t)(t14 >> 7));
+            }
+        }
+        {
+            // Arpeggio and the Shift layer of Arc, Kosmos and Celestia.
+            const uint8_t ar = g_nuutMidiState.arpOn ? 127 : 0;
+            if(ar != lastArp_) { lastArp_ = ar; Send(0xB0, 44, ar); }
+            const float alt[3] = {g_nuutMidiState.modAmount, g_nuutMidiState.arpPattern, g_nuutMidiState.arpSpeed};
+            for(int i = 0; i < 3; i++)
+            {
+                const uint8_t v = ToCc(alt[i]);
+                if(v != lastAlt_[i]) { lastAlt_[i] = v; Send(0xB0, 45 + i, v); }
             }
         }
         const uint8_t cs = g_nuutMidiState.crystal == 0 ? 0 : g_nuutMidiState.crystal == 1 ? 64 : 127;
@@ -133,6 +151,8 @@ class NuutMidi
     uint8_t lastCrystal_ = 255, lastTm_ = 255, lastPr_ = 0, lastMelody_ = 255, lastMorph_ = 255;
     int lastPos_ = -1;
     uint8_t lastCycle_ = 255;
+    uint8_t lastArp_ = 255;
+    uint8_t lastAlt_[3] = {255, 255, 255};
     uint8_t lastCpuAvg_ = 255, lastCpuMax_ = 255;
     unsigned heldMask_ = 0;
     int refresh_ = 0;
